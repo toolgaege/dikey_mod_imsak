@@ -10,30 +10,42 @@ import '../services/vakit_api_service.dart';
 import '../services/storage_service.dart';
 import '../models/place_model.dart';
 import '../utils/colors.dart';
+import '../services/daily_hijri_date.dart';
 import '../utils/date_utils.dart' as app_date_utils;
 import '../widgets/drawer_menu.dart';
 // import 'vertical_clock_page.dart';
 
 class HomePage extends StatefulWidget {
-  const HomePage({super.key});
+  const HomePage({super.key, this.now, this.api, this.storage});
+
+  final DateTime Function()? now;
+  final VakitApiService? api;
+  final StorageService? storage;
 
   @override
   State<HomePage> createState() => _HomePageState();
 }
 
 class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
-  final VakitApiService _apiService = VakitApiService();
-  final StorageService _storageService = StorageService();
+  late final VakitApiService _apiService = widget.api ?? VakitApiService();
+  late final StorageService _storageService =
+      widget.storage ?? StorageService();
+  late final DailyHijriDate _hijri = DailyHijriDate(
+    storage: _storageService,
+    api: _apiService,
+    onChanged: () {
+      if (mounted) setState(() {});
+    },
+  );
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
 
   late AnimationController _animationController;
-  late Timer _timer;
+  Timer? _timer;
   Timer? _dailyUpdateTimer;
   String _lastUpdateDate = '';
 
   String currentTime = '';
   String currentDate = '';
-  String hijriDate = '';
   String nextPrayer = '';
   String currentPrayer = '';
   String timeToNextPrayer = '';
@@ -41,13 +53,15 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
   // Test modu için
   bool _isTestMode = false;
   Duration _timeOffset = Duration.zero;
-  DateTime get _now =>
-      _isTestMode ? DateTime.now().add(_timeOffset) : DateTime.now();
+  DateTime get _clockNow => widget.now?.call() ?? DateTime.now();
+  DateTime get _now {
+    final now = _clockNow;
+    return _isTestMode ? now.add(_timeOffset) : now;
+  }
 
   PlaceModel? selectedPlace;
   Map<String, String> prayerTimes = {};
   bool isLoading = false;
-  bool _hijriLoaded = false;
   bool _isLocaleInitialized = false;
   String? errorMessage;
 
@@ -82,7 +96,8 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
   @override
   void dispose() {
     _animationController.dispose();
-    _timer.cancel();
+    _timer?.cancel();
+    _hijri.dispose();
     _dailyUpdateTimer?.cancel();
     super.dispose();
   }
@@ -102,14 +117,6 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
       final now = _now;
       final todayDate =
           '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
-
-      // Önce cache'deki Hicri tarihi yükle
-      final cachedHijri = await _storageService.loadCachedHijriDate();
-      if (cachedHijri != null) {
-        setState(() {
-          hijriDate = cachedHijri;
-        });
-      }
 
       // Kayıtlı yeri yükle (offline mod için)
       selectedPlace = await _storageService.loadSelectedPlace();
@@ -162,7 +169,6 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
     } finally {
       setState(() {
         isLoading = false;
-        _hijriLoaded = true;
       });
     }
   }
@@ -266,6 +272,7 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
     });
 
     try {
+      final simulated = _isTestMode;
       final now = _now;
       final todayDate =
           '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
@@ -303,15 +310,16 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
         if (response.times.isNotEmpty) {
           final firstDay = response.times.first;
           final todayTimes = firstDay.toTurkishMap();
-
-          // API'den gelen Hicri tarihi kaydet
-          if (firstDay.hijriDate != null) {
-            final hijriStr = app_date_utils.DateUtils.formatHijriFromApi(
-                firstDay.hijriDate!);
-            await _storageService.cacheHijriDate(hijriStr, todayDate);
-            setState(() {
-              hijriDate = hijriStr;
-            });
+          final hijri = firstDay.hijriDate;
+          if (!simulated &&
+              !_isTestMode &&
+              hijri != null &&
+              firstDay.date == todayDate) {
+            _hijri.update(_clockNow);
+            _hijri.acceptApiDate(
+              todayDate,
+              app_date_utils.DateUtils.formatHijriFromApi(hijri),
+            );
           }
 
           setState(() {
@@ -410,15 +418,13 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
   }
 
   void _updateTime() {
-    final now = DateTime.now();
+    final now = _clockNow;
+    final day = _isTestMode ? now.add(_timeOffset) : now;
+    _hijri.update(day, suspended: _isTestMode);
     setState(() {
       currentTime = DateFormat('HH:mm:ss').format(now);
       if (_isLocaleInitialized) {
-        currentDate = DateFormat('dd MMMM yyyy, EEEE', 'tr').format(now);
-      }
-      // Hicri tarih: API'den gelen tarih varsa onu koru, yoksa lokal hesapla
-      if (hijriDate.isEmpty && _hijriLoaded) {
-        hijriDate = app_date_utils.DateUtils.calculateHijriDate(now);
+        currentDate = DateFormat('dd MMMM yyyy, EEEE', 'tr').format(day);
       }
     });
     _calculateNextPrayer();
@@ -535,6 +541,7 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
               _timeOffset = Duration.zero;
             }
           });
+          _updateTime();
           if (!value && selectedPlace != null) {
             _fetchPrayerTimes(selectedPlace!);
           }
@@ -729,7 +736,7 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
           ),
           const SizedBox(height: 4),
           Text(
-            hijriDate,
+            _hijri.display,
             style: TextStyle(
               fontSize: 22 * scaleFactor,
               color: AppColors.white,
@@ -891,14 +898,15 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
             );
           },
         );
-        if (picked != null) {
-          final now = DateTime.now();
+        if (picked != null && mounted) {
+          final now = _clockNow;
           final todayStart = DateTime(now.year, now.month, now.day);
           final diff = picked.difference(todayStart);
 
           setState(() {
             _timeOffset = diff;
           });
+          _updateTime();
 
           if (selectedPlace != null) {
             await _fetchPrayerTimes(selectedPlace!);

@@ -5,7 +5,6 @@ import '../models/place_model.dart';
 import '../models/prayer_time_db_model.dart';
 import '../models/prayer_times_model.dart';
 import 'database_service.dart';
-import 'vakit_api_service.dart';
 
 class StorageService {
   static const String _keySelectedPlace = 'selected_place';
@@ -15,6 +14,7 @@ class StorageService {
   static const String _keyDefaultPage = 'default_page';
   static const String _keyCachedHijriDate = 'cached_hijri_date';
   static const String _keyCachedHijriDateFor = 'cached_hijri_date_for';
+  static const String _keyCachedHijriRecord = 'cached_hijri_record';
   static const String _keyHijriSourceVersion = 'hijri_source_version';
   static const String _hijriSourceVersionCurrent = 'diyanet_v1';
 
@@ -228,51 +228,20 @@ class StorageService {
     await _dbService.printDatabaseStats();
   }
 
-  /// Arka planda yıllık Hicri verisini DB'ye yazar (offline destek).
-  /// Konum bağımsız sabit Ankara koord. + method=13 ile 365 gün çekilir.
-  /// Aynı yıl için DB'de Ankara placeId kaydı varsa hiç istek atılmaz.
-  /// Tüm hatalar sessizce yutulur (offline'da fail eder, bir sonraki online
-  /// açılışta tekrar denenir).
-  Future<void> ensureHijriYearSyncedSilently(VakitApiService api) async {
-    if (kIsWeb) return;
-    try {
-      final ankara = PlaceModel(
-        id: 'ankara_default_hijri',
-        country: 'Turkey',
-        region: 'Ankara',
-        city: 'Ankara',
-        latitude: 39.9334,
-        longitude: 32.8597,
-      );
-      final year = DateTime.now().year;
-      if (await hasYearDataInDB(year, ankara.id)) {
-        debugPrint('ℹ️ Yıllık Hicri sync gereksiz ($year zaten DB\'de).');
-        return;
-      }
-      debugPrint('🌐 Arka plan yıllık Hicri sync başlıyor ($year)...');
-      final response = await api.getYearlyTimes(
-        lat: ankara.latitude,
-        lng: ankara.longitude,
-        year: year,
-      );
-      await saveYearlyPrayerTimes(response, ankara, year);
-      debugPrint('✅ Yıllık Hicri sync tamamlandı (offline destek hazır).');
-    } catch (e) {
-      debugPrint('⚠️ Yıllık sync başarısız (offline olabilir): $e');
-    }
-  }
-
   /// Eski sürümden (gToH endpoint'iyle alınmış, 1 gün geride) kalan
   /// Hicri cache'i temizle. Aynı sürümle bir kere çalıştırılır.
   Future<void> clearHijriCacheIfStaleVersion() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      if (prefs.getString(_keyHijriSourceVersion) != _hijriSourceVersionCurrent) {
+      if (prefs.getString(_keyHijriSourceVersion) !=
+          _hijriSourceVersionCurrent) {
         await prefs.remove(_keyCachedHijriDate);
         await prefs.remove(_keyCachedHijriDateFor);
+        await prefs.remove(_keyCachedHijriRecord);
         await prefs.setString(
             _keyHijriSourceVersion, _hijriSourceVersionCurrent);
-        debugPrint('🧹 Eski Hicri cache temizlendi (sürüm: $_hijriSourceVersionCurrent)');
+        debugPrint(
+            '🧹 Eski Hicri cache temizlendi (sürüm: $_hijriSourceVersionCurrent)');
       }
     } catch (e) {
       debugPrint('Hicri cache sürüm kontrol hatası: $e');
@@ -282,52 +251,28 @@ class StorageService {
   /// Hicri tarihi önbelleğe al (API'den gelen doğru tarih)
   Future<void> cacheHijriDate(String hijriDateStr, String gregorianDate) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_keyCachedHijriDate, hijriDateStr);
-    await prefs.setString(_keyCachedHijriDateFor, gregorianDate);
+    await prefs.setString(
+      _keyCachedHijriRecord,
+      jsonEncode({'date': gregorianDate, 'value': hijriDateStr}),
+    );
   }
 
-  /// Hicri tarihi yükle: önce SharedPreferences, sonra DB
-  Future<String?> loadCachedHijriDate() async {
-    final now = DateTime.now();
-    final todayStr =
-        '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
-
-    // 1. SharedPreferences cache
+  /// Reads only a timings API value for the requested Gregorian day.
+  Future<String?> loadSpCachedHijriDate(String dateKey) async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final cachedFor = prefs.getString(_keyCachedHijriDateFor);
-      if (cachedFor == todayStr) {
-        final cached = prefs.getString(_keyCachedHijriDate);
-        if (cached != null) return cached;
+      final raw = prefs.getString(_keyCachedHijriRecord);
+      if (raw != null) {
+        final record = jsonDecode(raw);
+        if (record is Map && record['date'] == dateKey) {
+          final value = record['value'];
+          if (value is String && value.isNotEmpty) return value;
+        }
+        return null;
       }
     } catch (e) {
       debugPrint('Hicri SP cache hatası: $e');
     }
-
-    // 2. Veritabanından yıllık veriden oku
-    if (!kIsWeb) {
-      try {
-        final hijriMap = await _dbService.getHijriDateByDate(todayStr);
-        if (hijriMap != null) {
-          // DateUtils kullanmadan basit format
-          const hijriMonths = [
-            'Muharrem', 'Safer', 'Rebiülevvel', 'Rebiülahir',
-            'Cemaziyelevvel', 'Cemaziyelahir', 'Recep', 'Şaban',
-            'Ramazan', 'Şevval', 'Zilkade', 'Zilhicce'
-          ];
-          final m = hijriMap['month']!;
-          final monthName = (m >= 1 && m <= 12) ? hijriMonths[m - 1] : '?';
-          final hijriStr = '${hijriMap['day']} ($m) $monthName ${hijriMap['year']}';
-          // SharedPreferences'a da kaydet
-          await cacheHijriDate(hijriStr, todayStr);
-          print('✅ Hicri tarih veritabanından yüklendi: $hijriStr');
-          return hijriStr;
-        }
-      } catch (e) {
-        debugPrint('Hicri DB hatası: $e');
-      }
-    }
-
     return null;
   }
 
