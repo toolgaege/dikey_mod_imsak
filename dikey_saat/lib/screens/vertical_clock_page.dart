@@ -6,13 +6,18 @@ import 'package:intl/intl.dart';
 import 'package:intl/date_symbol_data_local.dart';
 import '../utils/colors.dart';
 import '../utils/date_utils.dart' as app_date_utils;
+import '../services/daily_hijri_date.dart';
 import '../services/storage_service.dart';
 import '../services/vakit_api_service.dart';
 import '../widgets/analog_clock.dart';
 import '../widgets/drawer_menu.dart';
 
 class VerticalClockPage extends StatefulWidget {
-  const VerticalClockPage({super.key});
+  const VerticalClockPage({super.key, this.now, this.api, this.storage});
+
+  final DateTime Function()? now;
+  final VakitApiService? api;
+  final StorageService? storage;
 
   @override
   State<VerticalClockPage> createState() => _VerticalClockPageState();
@@ -21,89 +26,38 @@ class VerticalClockPage extends StatefulWidget {
 class _VerticalClockPageState extends State<VerticalClockPage> {
   late Timer _timer;
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
-  final StorageService _storageService = StorageService();
-  final VakitApiService _apiService = VakitApiService();
+  late final StorageService _storageService =
+      widget.storage ?? StorageService();
+  late final VakitApiService _apiService = widget.api ?? VakitApiService();
   String _timeString = '';
   String _dateString = '';
-  String _hijriDateString = '';
   String _rumiDateString = '';
   String _dayName = '';
-  String? _cachedApiHijriDate;
-  String _lastHijriCheckDate = '';
-  bool _hijriLoaded = false;
+  late final DailyHijriDate _hijri = DailyHijriDate(
+    storage: _storageService,
+    api: _apiService,
+    onChanged: () {
+      if (mounted) setState(() {});
+    },
+  );
 
   @override
   void initState() {
     super.initState();
     initializeDateFormatting('tr', null);
-    _initHijri();
     _updateTime();
     _timer =
         Timer.periodic(const Duration(seconds: 1), (Timer t) => _updateTime());
   }
 
-  Future<void> _initHijri() async {
-    await _storageService.clearHijriCacheIfStaleVersion();
-    await _refreshHijriDate();
-    if (mounted) setState(() => _hijriLoaded = true);
-  }
-
-  String _formatDateKey(DateTime date) {
-    return '${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}';
-  }
-
-  Future<void> _refreshHijriDate([DateTime? now]) async {
-    final current = now ?? DateTime.now();
-    final todayKey = _formatDateKey(current);
-    if (_lastHijriCheckDate == todayKey) {
-      return;
-    }
-    _lastHijriCheckDate = todayKey;
-
-    final cached = await _storageService.loadCachedHijriDate();
-    if (!mounted) return;
-
-    if (cached != null) {
-      setState(() {
-        _cachedApiHijriDate = cached;
-      });
-      return;
-    }
-
-    final hijri = await _apiService.getHijriDate(current);
-    if (!mounted) return;
-
-    if (hijri != null) {
-      final hijriStr = app_date_utils.DateUtils.formatHijriFromApi(hijri);
-      await _storageService.cacheHijriDate(hijriStr, todayKey);
-      if (!mounted) return;
-      setState(() {
-        _cachedApiHijriDate = hijriStr;
-      });
-    } else {
-      setState(() {
-        _cachedApiHijriDate = null;
-      });
-    }
-  }
-
   void _updateTime() {
     if (mounted) {
-      final now = DateTime.now();
-      if (_formatDateKey(now) != _lastHijriCheckDate) {
-        _refreshHijriDate(now);
-      }
+      final now = widget.now?.call() ?? DateTime.now();
+      _hijri.update(now);
       setState(() {
         _timeString = DateFormat('HH:mm:ss').format(now);
         // CUMA
         _dayName = DateFormat('EEEE', 'tr').format(now).toUpperCase();
-
-        // H: API'den gelen Hicri tarih. Yüklenmeden önce boş göster,
-        // yükleme tamamlanınca (başarısız bile olsa) lokal fallback kullan.
-        _hijriDateString = _cachedApiHijriDate ??
-            (_hijriLoaded
-                ? app_date_utils.DateUtils.calculateHijriDate(now)
-                : '');
 
         // M: 9 (5) Mayıs 2025
         _dateString = DateFormat('d (M) MMMM yyyy', 'tr').format(now);
@@ -117,6 +71,7 @@ class _VerticalClockPageState extends State<VerticalClockPage> {
   @override
   void dispose() {
     _timer.cancel();
+    _hijri.dispose();
     super.dispose();
   }
 
@@ -209,7 +164,7 @@ class _VerticalClockPageState extends State<VerticalClockPage> {
                                 child: Column(
                                   children: [
                                     _buildDateRow(
-                                        'H:', _hijriDateString, scaleFactor),
+                                        'H:', _hijri.display, scaleFactor),
                                     const SizedBox(height: 10),
                                     _buildDateRow(
                                         'M:', _dateString, scaleFactor),
